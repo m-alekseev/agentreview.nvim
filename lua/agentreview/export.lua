@@ -27,7 +27,15 @@ function M.render(comments, scope)
     local snippet = table.concat(c.snippet, "\n")
     local f = fence(snippet)
     out[#out + 1] = ""
-    out[#out + 1] = ("## %s:%d-%d"):format(c.path, c.start, c["end"])
+    local path = c.path
+    if c.checkout then
+      path = c.path:sub(#c.checkout.prefix + 1)
+      path = c.checkout.path .. "/" .. path
+    end
+    out[#out + 1] = ("## %s:%d-%d"):format(path, c.start, c["end"])
+    if c.checkout then
+      out[#out + 1] = "Branch " .. inline(c.checkout.branch)
+    end
     out[#out + 1] = f .. "diff"
     out[#out + 1] = snippet
     out[#out + 1] = f

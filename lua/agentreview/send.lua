@@ -5,11 +5,18 @@ local target = require("agentreview.target")
 local M = {}
 
 function M.send(opts, done)
-  local git_dir, err = git.git_dir(opts.repo_root)
-  if not git_dir then
-    return done(false, err)
+  local path
+  if git.has_git_marker(opts.repo_root) then
+    local git_dir, err = git.git_dir(opts.repo_root)
+    if not git_dir then
+      return done(false, err)
+    end
+    path = git_dir .. "/agent-review.md"
+  else
+    local dir = vim.fn.stdpath("cache") .. "/agentreview"
+    vim.fn.mkdir(dir, "p", 448)
+    path = dir .. "/" .. vim.fn.sha256(opts.repo_root) .. ".md"
   end
-  local path = git_dir .. "/agent-review.md"
   if vim.fn.writefile(vim.split(export.render(opts.comments, opts.scope), "\n", { plain = true }), path) ~= 0 then
     return done(false, "cannot write " .. path)
   end

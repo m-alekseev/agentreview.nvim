@@ -86,6 +86,7 @@ end
 
 local function show_help()
   local entries = {
+    { "<leader>e", "toggle changed files" },
     { "]h [h", "next / previous hunk" },
     { "]f [f", "next / previous file" },
     { "c", "comment (visual) / edit comment" },
@@ -153,11 +154,20 @@ local function set_keymaps(buf)
   map("n", "[h", function()
     diff.next_hunk(comments.parsed, false)
   end)
+  local function step(delta)
+    local index = comments.index + delta
+    while comments.review.files[index] do
+      if comments.review:included(index) then
+        return comments.select_file(index)
+      end
+      index = index + delta
+    end
+  end
   map("n", "]f", function()
-    diff.next_file(comments.parsed, true)
+    step(1)
   end)
   map("n", "[f", function()
-    diff.next_file(comments.parsed, false)
+    step(-1)
   end)
   map("x", "c", function()
     comments.add(visual_selection())
@@ -205,10 +215,14 @@ local function refresh_winbar()
   else
     text = "→ agent lookup failed"
   end
-  vim.wo[win].winbar = (text:gsub("%%", "%%%%"))
+  vim.wo[win].winbar = " %{b:agentreview_file} %= " .. text:gsub("%%", "%%%%")
 end
 
-local function show(root, lines, parsed, scope)
+local function show(root, lines, parsed, scope, workspace)
+  if #parsed.files == 0 then
+    notify("could not identify files in the diff", vim.log.levels.ERROR)
+    return
+  end
   if #comments.items > 0 then
     notify(("discarding %d comment(s) from the previous review"):format(#comments.items), vim.log.levels.WARN)
   end
@@ -234,38 +248,76 @@ local function show(root, lines, parsed, scope)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "diff"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
   vim.api.nvim_buf_set_name(buf, "agentreview://diff")
   vim.wo.number = true
   vim.wo.signcolumn = "yes:1"
   vim.wo.statuscolumn = "%=%l%s"
   vim.wo.conceallevel = 2
   vim.wo.concealcursor = "nvic"
-  highlight.apply(buf, lines, parsed)
 
   M.root = root
   M.scope = scope
-  comments.attach(buf, parsed)
+  local sync
+  local function select_file(index, row)
+    local file = parsed.files[index]
+    if not parsed:included(index) then
+      return
+    end
+    if comments.index ~= index then
+      local next_file = parsed.files[index + 1]
+      local slice = vim.list_slice(lines, file.line, next_file and next_file.line - 1 or #lines)
+      local current = diff.parse(slice)
+      vim.bo[buf].modifiable = true
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, slice)
+      vim.bo[buf].modifiable = false
+      highlight.apply(buf, slice, current)
+      comments.display(index, current)
+      local label = file.path
+      if file.checkout then
+        label = file.checkout.branch .. "  " .. label
+        if file.checkout.linked then
+          label = label .. "  ·  " .. file.checkout.path
+        end
+      end
+      vim.b[buf].agentreview_file = ("%d/%d  %s"):format(index, #parsed.files, label)
+    end
+    vim.api.nvim_win_set_cursor(0, { row or 1, 0 })
+    vim.cmd("normal! zt")
+    sync(index)
+  end
+
+  comments.attach(buf, select_file, parsed)
   set_keymaps(buf)
+  sync = require("agentreview.tree").attach(buf, parsed, workspace or #parsed.files > 1, select_file, root)
+  select_file(1)
   refresh_winbar()
 end
 
 function M.open(base)
-  local root = repo_root()
+  base = base or ""
+  local root
+  if base == "" then
+    local cwd = vim.fn.getcwd()
+    root = git.root(cwd) or cwd
+  else
+    root = repo_root()
+  end
   if not root then
     return
   end
-  local lines, parsed = diff.build(base ~= "" and base or nil, root)
+  local lines, parsed, workspace = diff.build(base ~= "" and base or nil, root, nil, M.config.untracked_excludes)
   if not lines then
     notify(parsed, vim.log.levels.ERROR)
     return
   end
   local scope = "changes not committed yet (staged, unstaged and untracked files)"
+  if vim.tbl_contains(M.config.untracked_excludes or {}, "*") then
+    scope = "changes not committed yet (staged and unstaged, tracked files only)"
+  end
   if base ~= "" then
     scope = ("all changes since %s, committed and not (tracked files only)"):format(base)
   end
-  show(root, lines, parsed, scope)
+  show(root, lines, parsed, scope, workspace)
 end
 
 local function open_rev(root, rev)
@@ -323,7 +375,8 @@ function M.comment(o)
 end
 
 function M.send()
-  if #comments.items == 0 then
+  local pending = comments.sorted()
+  if #pending == 0 then
     notify("no comments to send", vim.log.levels.ERROR)
     return
   end
@@ -333,7 +386,7 @@ function M.send()
     return
   end
   send.send({
-    comments = comments.sorted(),
+    comments = pending,
     scope = M.scope,
     transport = transport,
     repo_root = root,
@@ -344,7 +397,7 @@ function M.send()
       return
     end
     if M.config.clear_on_send then
-      comments.clear()
+      comments.clear(pending)
     end
     refresh_winbar()
   end)

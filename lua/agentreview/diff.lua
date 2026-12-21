@@ -2,18 +2,25 @@ local git = require("agentreview.git")
 
 local M = {}
 
-function M.parse(lines)
+function M.parse(lines, owners)
   local files, hunks, map, file_of = {}, {}, {}, {}
   local file, in_hunk, old_n, new_n
 
+  local checkout
   for lnum, line in ipairs(lines) do
+    checkout = (owners and owners[lnum]) or checkout
     local gb = line:match("^diff %-%-git a/.* b/(.*)$")
     if gb then
-      file = { path = gb, line = lnum, binary = false }
+      file = { path = gb, line = lnum, binary = false, checkout = checkout, status = "M" }
       files[#files + 1] = file
       in_hunk = false
     elseif file and not in_hunk and line:match("^rename to ") then
       file.path = line:sub(11)
+      file.status = "R"
+    elseif file and not in_hunk and line:match("^new file mode ") then
+      file.status = "A"
+    elseif file and not in_hunk and line:match("^deleted file mode ") then
+      file.status = "D"
     elseif file and not in_hunk and line:match("^%+%+%+ b/") then
       file.path = vim.trim(line:sub(7))
     elseif file and not in_hunk and line:match("^Binary files ") then
@@ -75,21 +82,45 @@ local function default_base(root)
   return tree and vim.trim(tree) or "HEAD"
 end
 
-local function collect(base, root, commit)
+local function collect(base, root, commit, prefix, excludes)
   local args = { "diff", "--no-color", "--no-ext-diff", base or default_base(root), "--" }
   if commit then
     args = { "show", "--format=", "--no-color", "--no-ext-diff", "--diff-merges=first-parent", commit, "--" }
   end
+  local tracked_only = vim.tbl_contains(excludes or {}, "*")
+  if tracked_only and not base and not commit then
+    table.insert(args, 2, "--ignore-submodules=untracked")
+  end
+  local src, dst = "--src-prefix=a/" .. prefix, "--dst-prefix=b/" .. prefix
+  table.insert(args, 2, src)
+  table.insert(args, 3, dst)
   local out, err = git.run(args, root)
   if not out then
     return nil, err
   end
+  if prefix ~= "" then
+    out = out:gsub("\n(rename [^ ]+ )", "\n%1" .. prefix:gsub("%%", "%%%%"))
+  end
   local chunks = { out }
-  if not base and not commit then
-    local untracked = git.run({ "ls-files", "--others", "--exclude-standard" }, root)
-    for path in vim.gsplit(untracked or "", "\n", { plain = true, trimempty = true }) do
-      local d = git.run({ "diff", "--no-color", "--no-index", "--", "/dev/null", path }, root, { 1 })
-      chunks[#chunks + 1] = d
+  if not base and not commit and not tracked_only then
+    local list = { "ls-files", "-z", "--others", "--exclude-standard" }
+    for _, pattern in ipairs(excludes or {}) do
+      table.insert(list, "--exclude=" .. pattern)
+    end
+    local untracked, list_err = git.run(list, root)
+    if not untracked then
+      return nil, list_err
+    end
+    for path in vim.gsplit(untracked, "\0", { plain = true, trimempty = true }) do
+      if not vim.endswith(path, "/") then
+        local d, diff_err = git.run({
+          "diff", src, dst, "--no-color", "--no-index", "--", "/dev/null", path,
+        }, root, { 1 })
+        if not d then
+          return nil, diff_err
+        end
+        chunks[#chunks + 1] = d
+      end
     end
   end
   return table.concat(chunks)
@@ -110,35 +141,63 @@ function M.commits(root)
   return list
 end
 
-function M.build(base, root, commit)
-  local text, err = collect(base, root, commit)
-  if not text then
+function M.build(base, root, commit, excludes)
+  local checkouts, err
+  if base or commit then
+    checkouts = { { path = root, prefix = "" } }
+  else
+    checkouts, err = git.checkouts(root)
+  end
+  if not checkouts then
     return nil, err
   end
-  local lines = vim.split(text, "\n", { plain = true })
-  if lines[#lines] == "" then
-    lines[#lines] = nil
+  if #checkouts == 0 then
+    return nil, "no Git repositories found in " .. root
+  end
+  local lines, owners = {}, {}
+  for _, checkout in ipairs(checkouts) do
+    local text, failure = collect(base, checkout.path, commit, checkout.prefix, excludes)
+    if not text then
+      return nil, checkout.path .. ": " .. failure
+    end
+    if text ~= "" then
+      if checkout.branch then
+        owners[#lines + 1] = checkout
+      end
+      local chunk = vim.split(text, "\n", { plain = true })
+      if chunk[#chunk] == "" then
+        chunk[#chunk] = nil
+      end
+      vim.list_extend(lines, chunk)
+    end
   end
   if #lines == 0 then
     return nil, "no changes"
   end
-  return lines, M.parse(lines)
+  local parsed = M.parse(lines, owners)
+  parsed.selected = {}
+  function parsed:included(index)
+    local file = self.files[index]
+    return file and (not next(self.selected) or self.selected[file.checkout])
+  end
+  return lines, parsed, #checkouts > 1 or checkouts[1].prefix ~= ""
 end
 
-local function jump(list, forward, key)
+function M.next_hunk(parsed, forward)
+  local list = parsed.hunks
   local cur = vim.api.nvim_win_get_cursor(0)[1]
   local target
   if forward then
     for _, item in ipairs(list) do
-      if item[key] > cur then
-        target = item[key]
+      if item.line > cur then
+        target = item.line
         break
       end
     end
   else
     for i = #list, 1, -1 do
-      if list[i][key] < cur then
-        target = list[i][key]
+      if list[i].line < cur then
+        target = list[i].line
         break
       end
     end
@@ -146,14 +205,6 @@ local function jump(list, forward, key)
   if target then
     vim.api.nvim_win_set_cursor(0, { target, 0 })
   end
-end
-
-function M.next_hunk(parsed, forward)
-  jump(parsed.hunks, forward, "line")
-end
-
-function M.next_file(parsed, forward)
-  jump(parsed.files, forward, "line")
 end
 
 return M

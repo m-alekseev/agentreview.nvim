@@ -68,23 +68,39 @@ local function input(initial, cb)
   vim.cmd.startinsert({ bang = true })
 end
 
-function M.attach(buf, parsed)
-  if M.buf and vim.api.nvim_buf_is_valid(M.buf) then
-    vim.api.nvim_buf_clear_namespace(M.buf, ns, 0, -1)
-  end
-  M.buf, M.parsed, M.items = buf, parsed, {}
+function M.attach(buf, select_file, review)
+  M.review = review
+  M.buf, M.select_file, M.items = buf, select_file, {}
+  M.index = nil
 end
 
-function M.clear()
+function M.display(index, parsed)
+  M.index, M.parsed = index, parsed
+  vim.api.nvim_buf_clear_namespace(M.buf, ns, 0, -1)
+  for _, c in ipairs(M.items) do
+    if c.index == index then
+      render(c)
+    end
+  end
+end
+
+function M.clear(sent)
   if M.buf and vim.api.nvim_buf_is_valid(M.buf) then
     vim.api.nvim_buf_clear_namespace(M.buf, ns, 0, -1)
   end
-  M.items = {}
+  M.items = sent and vim.tbl_filter(function(c)
+    return not vim.tbl_contains(sent, c)
+  end, M.items) or {}
 end
 
 function M.sorted()
-  local list = vim.list_slice(M.items)
+  local list = vim.tbl_filter(function(c)
+    return M.review:included(c.index)
+  end, M.items)
   table.sort(list, function(a, b)
+    if a.index ~= b.index then
+      return a.index < b.index
+    end
     return a.first < b.first
   end)
   return list
@@ -92,7 +108,7 @@ end
 
 function M.at(lnum)
   for _, c in ipairs(M.sorted()) do
-    if c.first <= lnum and lnum <= c.last then
+    if c.index == M.index and c.first <= lnum and lnum <= c.last then
       return c
     end
   end
@@ -105,8 +121,11 @@ function M.add(sel)
     return
   end
   local snippet = vim.api.nvim_buf_get_lines(M.buf, sel.first - 1, sel.last, false)
+  local index = M.index
   input("", function(text)
     local c = {
+      index = index,
+      checkout = M.review.files[index].checkout,
       path = range.path,
       start = range.start,
       ["end"] = range["end"],
@@ -120,14 +139,18 @@ function M.add(sel)
       ec = sel.ec,
     }
     M.items[#M.items + 1] = c
-    render(c)
+    if c.index == M.index then
+      render(c)
+    end
   end)
 end
 
 function M.edit(c)
   input(c.text, function(text)
     c.text = text
-    render(c)
+    if c.index == M.index then
+      render(c)
+    end
   end)
 end
 
@@ -145,24 +168,13 @@ end
 function M.jump(forward)
   local cur = vim.api.nvim_win_get_cursor(0)[1]
   local list = M.sorted()
-  local target
-  if forward then
-    for _, c in ipairs(list) do
-      if c.first > cur then
-        target = c.first
-        break
-      end
+  for i = 1, #list do
+    local c = list[forward and i or #list - i + 1]
+    local delta = c.index == M.index and c.first - cur or c.index - M.index
+    if (forward and delta > 0) or (not forward and delta < 0) then
+      M.select_file(c.index, c.first)
+      return
     end
-  else
-    for i = #list, 1, -1 do
-      if list[i].first < cur then
-        target = list[i].first
-        break
-      end
-    end
-  end
-  if target then
-    vim.api.nvim_win_set_cursor(0, { target, 0 })
   end
 end
 
@@ -173,7 +185,7 @@ function M.list()
     items[#items + 1] = {
       bufnr = M.buf,
       lnum = c.first,
-      text = ("%s:%d-%d %s"):format(c.path, c.start, c["end"], c.text:gsub("\n", " ")),
+      text = ("%s:%d-%d %s"):format(c.checkout and (c.checkout.branch .. " " .. c.path) or c.path, c.start, c["end"], c.text:gsub("\n", " ")),
     }
   end
   vim.fn.setqflist({}, " ", { title = "Agent review comments", items = items })
@@ -183,7 +195,7 @@ function M.list()
     local win = vim.fn.bufwinid(M.buf)
     if c and win ~= -1 then
       vim.api.nvim_set_current_win(win)
-      vim.api.nvim_win_set_cursor(win, { c.first, 0 })
+      M.select_file(c.index, c.first)
     end
   end, { buffer = true })
 end
