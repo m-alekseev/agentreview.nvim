@@ -14,6 +14,8 @@ function M.parse(lines, owners)
       file = { path = gb, line = lnum, binary = false, checkout = checkout, status = "M" }
       files[#files + 1] = file
       in_hunk = false
+    elseif file and not in_hunk and line:match("^rename from ") then
+      file.old_path = line:sub(13)
     elseif file and not in_hunk and line:match("^rename to ") then
       file.path = line:sub(11)
       file.status = "R"
@@ -82,13 +84,13 @@ local function default_base(root)
   return tree and vim.trim(tree) or "HEAD"
 end
 
-local function collect(base, root, commit, prefix, excludes)
-  local args = { "diff", "--no-color", "--no-ext-diff", base or default_base(root), "--" }
+local function collect(base, co, commit, excludes, options)
+  local root, prefix = co.path, co.prefix
+  local args = { "diff", "--no-color", "--no-ext-diff", base or co.merge_base or default_base(root), "--" }
   if commit then
     args = { "show", "--format=", "--no-color", "--no-ext-diff", "--diff-merges=first-parent", commit, "--" }
   end
-  local tracked_only = vim.tbl_contains(excludes or {}, "*")
-  if tracked_only and not base and not commit then
+  if not base and not commit then
     table.insert(args, 2, "--ignore-submodules=untracked")
   end
   local src, dst = "--src-prefix=a/" .. prefix, "--dst-prefix=b/" .. prefix
@@ -102,10 +104,12 @@ local function collect(base, root, commit, prefix, excludes)
     out = out:gsub("\n(rename [^ ]+ )", "\n%1" .. prefix:gsub("%%", "%%%%"))
   end
   local chunks = { out }
-  if not base and not commit and not tracked_only then
+  if not base and not commit then
     local list = { "ls-files", "-z", "--others", "--exclude-standard" }
     for _, pattern in ipairs(excludes or {}) do
-      table.insert(list, "--exclude=" .. pattern)
+      if pattern ~= "*" then
+        table.insert(list, "--exclude=" .. pattern)
+      end
     end
     local untracked, list_err = git.run(list, root)
     if not untracked then
@@ -113,13 +117,16 @@ local function collect(base, root, commit, prefix, excludes)
     end
     for path in vim.gsplit(untracked, "\0", { plain = true, trimempty = true }) do
       if not vim.endswith(path, "/") then
-        local d, diff_err = git.run({
-          "diff", src, dst, "--no-color", "--no-index", "--", "/dev/null", path,
-        }, root, { 1 })
-        if not d then
-          return nil, diff_err
+        co.untracked[prefix .. path] = true
+        if options.untracked then
+          local d, diff_err = git.run({
+            "diff", src, dst, "--no-color", "--no-index", "--", "/dev/null", path,
+          }, root, { 1 })
+          if not d then
+            return nil, diff_err
+          end
+          chunks[#chunks + 1] = d
         end
-        chunks[#chunks + 1] = d
       end
     end
   end
@@ -141,7 +148,8 @@ function M.commits(root)
   return list
 end
 
-function M.build(base, root, commit, excludes)
+function M.build(base, root, commit, excludes, options)
+  options = options or { untracked = not vim.tbl_contains(excludes or {}, "*") }
   local checkouts, err
   if base or commit then
     checkouts = { { path = root, prefix = "" } }
@@ -154,9 +162,14 @@ function M.build(base, root, commit, excludes)
   if #checkouts == 0 then
     return nil, "no Git repositories found in " .. root
   end
-  local lines, owners = {}, {}
+  local lines, owners, count = {}, {}, 0
   for _, checkout in ipairs(checkouts) do
-    local text, failure = collect(base, checkout.path, commit, checkout.prefix, excludes)
+    checkout.untracked = {}
+    if options.feature and not base and not commit then
+      git.feature_base(checkout, (options.overrides or {})[checkout.id])
+    end
+    local text, failure = collect(base, checkout, commit, excludes, options)
+    count = count + vim.tbl_count(checkout.untracked)
     if not text then
       return nil, checkout.path .. ": " .. failure
     end
@@ -171,14 +184,34 @@ function M.build(base, root, commit, excludes)
       vim.list_extend(lines, chunk)
     end
   end
-  if #lines == 0 then
-    return nil, "no changes"
-  end
   local parsed = M.parse(lines, owners)
-  parsed.selected = {}
+  if #lines > 0 and #parsed.files == 0 then
+    return nil, "could not identify files in the diff"
+  end
+  parsed.checkouts, parsed.options, parsed.count = checkouts, options, count
+  parsed.selected = options.selected or {}
+  parsed.by_key, parsed.renamed, parsed.by_id = {}, {}, {}
+  for _, co in ipairs(checkouts) do
+    if co.id then
+      parsed.by_id[co.id] = co
+    end
+  end
+  for i, file in ipairs(parsed.files) do
+    local co = file.checkout
+    local prefix = co and co.prefix or ""
+    local id = (co and co.id or root) .. "\0"
+    file.key = id .. file.path:sub(#prefix + 1)
+    parsed.by_key[file.key] = i
+    if file.old_path then
+      parsed.renamed[id .. file.old_path:sub(#prefix + 1)] = i
+    end
+    if co and co.untracked[file.path] then
+      file.status = "?"
+    end
+  end
   function parsed:included(index)
     local file = self.files[index]
-    return file and (not next(self.selected) or self.selected[file.checkout])
+    return file and (not next(self.selected) or self.selected[file.checkout.id])
   end
   return lines, parsed, #checkouts > 1 or checkouts[1].prefix ~= ""
 end

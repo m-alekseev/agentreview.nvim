@@ -119,6 +119,7 @@ function M.checkouts(root)
             local branch = entry.branch and entry.branch:gsub("^refs/heads/", "")
             result[#result + 1] = {
               path = dir,
+              id = (common_dir(dir) or dir) .. "\0" .. dir,
               prefix = repo_prefix,
               repo = repo,
               branch = branch or ("detached " .. entry.HEAD:sub(1, 8)),
@@ -130,6 +131,26 @@ function M.checkouts(root)
     end
   end
   return result
+end
+
+function M.branches(cwd)
+  local out, err = M.run({ "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes" }, cwd)
+  if not out then
+    return nil, err
+  end
+  return vim.split(out, "\n", { plain = true, trimempty = true })
+end
+
+function M.feature_base(co, override)
+  local ref = override or M.run({ "symbolic-ref", "-q", "refs/remotes/origin/HEAD" }, co.path)
+  ref = ref and vim.trim(ref)
+  local base = ref and M.run({ "merge-base", "HEAD", ref }, co.path)
+  if not base or vim.trim(base) == "" then
+    co.warning = "no merge base" .. (ref and (" for " .. ref) or "") .. " · pending only · gB"
+    return
+  end
+  co.base = ref:gsub("^refs/remotes/", ""):gsub("^refs/heads/", "")
+  co.merge_base = vim.trim(base)
 end
 
 function M.git_dir(cwd)

@@ -71,7 +71,7 @@ Changes (4)
 
 **Checkout selection and agent selection are independent.** Git does not record which agent made an edit. Changes from two agents sharing the same checkout appear together.
 
-With no checkouts selected, the review includes all changes. Press `Tab` again to deselect a checkout. Deselecting the last one restores the full review. Selection affects file navigation, comment jumps, the comment list and sending. Comments on excluded checkouts survive a send. Starting a new review replaces the current review and discards unsent comments.
+With no checkouts selected, the review includes all changes. Press `Tab` again to deselect a checkout. Deselecting the last one restores the full review. Selection affects file navigation, comment jumps, the comment list and sending. Comments on excluded checkouts survive a send. Use `R` to refresh in place. Starting another review or quitting with unsent comments prompts before discarding them. Drafts live only in this Neovim session.
 
 ## How discovery works
 
@@ -83,17 +83,36 @@ nr
         └── Examples: api/, repos/web/, services/payments/
 
 Each repository → git worktree list --porcelain -z
-                → live checkouts with pending changes
+                → live checkouts with changes in the selected comparison
                 → repository / branch / files in Snacks
 ```
 
 Discovery recognizes `.git` files and directories, including ignored checkouts and initialized submodules. It stops descending at each nested checkout and skips symlinks, `.git`, `.cache`, `.venv`, `venv`, `node_modules`, `vendor`, `build`, `dist` and `target`. A submodule commit change can appear alongside edits inside the submodule.
 
-Git’s registry also finds linked worktrees outside the workspace. Independent clones elsewhere are outside the scan. The sidebar omits missing, duplicate and clean checkouts. Branches show `local` for the main checkout or `worktree` for a linked checkout. Detached checkouts show a short commit ID. File markers are `A` added, `M` modified, `D` deleted and `R` renamed.
+Git’s registry also finds linked worktrees outside the workspace. Independent clones elsewhere are outside the scan. Pending mode omits missing, duplicate and clean checkouts. Feature mode also checks clean worktrees for committed changes. Branches show `local` for the main checkout or `worktree` for a linked checkout. Detached checkouts show a short commit ID. File markers are `A` added, `M` modified, `D` deleted and `R` renamed.
 
-Plain `nr` compares each checkout to its own `HEAD` and includes non-ignored untracked files by default. To review tracked changes only, set `untracked_excludes = { "*" }`. New files then appear only after staging. For a narrower exclusion, use patterns such as `{ ".venv/", "*.key" }`.
+## Review modes and refresh
 
-For committed changes, run `nr HEAD~3` or `nr origin/master` inside the relevant checkout to compare that revision with the current working tree. Use `:AgentReviewCommit HEAD` for just the latest commit. Explicit revisions stay in the current repository.
+These keys work in the diff and the Snacks list. The review stays open even when there are no pending edits.
+
+| Key | Action |
+| --- | --- |
+| `U` | Toggle eligible untracked files, marked `?`. The header counts hidden new files. |
+| `R` | Rescan repositories and worktrees, preserving selections, filters, drafts and the current file where possible. |
+| `B` | Toggle between pending edits and the complete feature diff. |
+| `gB` | Choose a base for the focused checkout and enter feature mode. Choose Automatic to reset. |
+
+Plain `nr` compares each checkout to its own `HEAD`. Set `show_untracked = false` to start with tracked edits only. While hidden, new files are counted without generating their diffs. `U` always respects Git ignores and the configured exclusions. The legacy `untracked_excludes = { "*" }` starts with untracked files hidden and lets `U` reveal them. Replace the wildcard with explicit patterns for files that must stay hidden.
+
+Feature mode compares the working tree with the merge base of `HEAD` and the selected branch. This includes committed, staged and unstaged changes together. The default comes from each repository’s local `origin/HEAD`. No fetch occurs, so the comparison uses the references already on disk. Check the displayed base and use `gB` for stacked branches. If the base is unavailable or has no common ancestor, the checkout shows a warning and keeps its pending edits.
+
+For a single checkout, use `nr HEAD~3` or `nr origin/master` to compare a revision to the working tree. Use `:AgentReviewCommit HEAD` for one commit. These explicit comparisons support `R` and stay in the current repository. The workspace controls `U`, `B` and `gB` apply to plain `nr`.
+
+### Drafts after a refresh
+
+Comments follow unchanged files, unique matching diff snippets and Git-detected renames within the same checkout. Ambiguous or missing matches appear under **Outdated comments**. Inspect them with Enter in the sidebar or `gl`. To reattach one, select the replacement lines in the diff, press `gc` and choose the draft. The inspection dialog also offers deletion.
+
+Sending skips outdated and hidden comments and keeps them in memory. A failed Git scan leaves the previous review intact.
 
 ## Sidebar keys
 
@@ -116,24 +135,39 @@ require("agentreview").setup({
   send_mode = "submit",
   prompt_template = "Review comments are in {path}",
   clear_on_send = true,
-  untracked_excludes = {},
+  show_untracked = false,
+  untracked_excludes = {
+    ".venv/", "venv/", "node_modules/", "dist/", "build/", "target/",
+    ".cache/", ".env", ".env.*", "*.key", "*.pem",
+  },
+  export_retention_days = 7,
+  export_max_files = 100,
 })
 ```
 
 - `transport`: `"herdr"`, `"clipboard"`, or a transport table (see below).
 - `send_mode` (herdr only): `"submit"` uses `herdr agent prompt`; `"paste"` uses `herdr pane send-text` (no Enter).
 - `prompt_template`: one-line prompt sent to the agent; `{path}` is the review file.
+- `show_untracked` controls initial visibility. The example hides new files. The plugin default shows them.
 - `untracked_excludes`: optional Git exclude patterns for untracked files in each repo, e.g. `{ ".venv/", "*.key" }`. Tracked changes always remain visible.
 - `clear_on_send`: drop only the sent comments after a successful send.
+
+## Export lifetime
+
+After a recipient is selected, each send writes a unique Markdown file under `vim.fn.stdpath("cache") .. "/agentreview/exports/"`. The plugin creates the directory on the first send. It creates private files so concurrent reviews can be read independently. The prompt contains the absolute path. The recipient needs access to that filesystem.
+
+Opening a review or sending feedback removes expired plugin exports. The default lifetime is seven days. Without another invocation, the files remain on disk. At the default limit of 100 recent exports, sending stops and drafts stay available. Review old exports or raise `export_max_files`. Both settings take positive integers.
+
+A blocked or explicitly undelivered send removes its new export. An uncertain delivery keeps the file until expiry. Cleanup skips symlinks, subdirectories, unrelated files, old `.git/agent-review.md` files and legacy cache paths.
 
 ## Commands
 
 | Command | Action |
 | --- | --- |
-| `:AgentReview [base]` | Open the diff: without `base`, everything not committed yet (working tree vs `HEAD`, plus untracked files); with `base`, everything after `base` (commits made since, staged and unstaged edits; untracked files are not included) |
+| `:AgentReview [base]` | Open the diff: without `base`, everything not committed yet (working tree vs `HEAD`, plus visible untracked files); with `base`, everything after `base` (commits made since, staged and unstaged edits; untracked files are not included) |
 | `:AgentReviewCommit [rev]` | Open only the changes of one commit (like `git show`); without `rev`, pick from the last 50 commits. Merge commits diff against the first parent |
 | `:'<,'>AgentReviewComment` | Comment on the selected lines |
-| `:AgentReviewSend` | Write `<git-dir>/agent-review.md` (outside Git, a workspace-specific file under Neovim’s cache in `agentreview/`) and send the prompt via the transport |
+| `:AgentReviewSend` | Export included comments to the private cache and send the prompt via the transport |
 | `:AgentReviewTarget` | Re-open the target picker |
 
 ## Keymaps (review buffer)
@@ -147,7 +181,8 @@ require("agentreview").setup({
 | `c` (on a comment) | edit comment |
 | `dc` | delete comment |
 | `]r` / `[r` | next / previous comment |
-| `gl` | list comments in quickfix |
+| `gl` | list comments, including outdated drafts, in quickfix |
+| `gc` (visual) | reattach an outdated draft to the selection |
 
 In the comment input: `<CR>` saves, `<Esc>` cancels, `<S-CR>` inserts a newline.
 

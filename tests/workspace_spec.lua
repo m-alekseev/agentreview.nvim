@@ -13,12 +13,16 @@ end
 describe("workspace review", function()
   local original = git.run
   local root, trees
+  local stdpath = vim.fn.stdpath
 
   before_each(function()
     trees = {}
     root = vim.fn.tempname()
     vim.fn.mkdir(root .. "/.git", "p")
     root = vim.uv.fs_realpath(root)
+    vim.fn.stdpath = function(key)
+      return key == "cache" and root or stdpath(key)
+    end
     for _, name in ipairs({ "a", "b", "clean" }) do
       vim.fn.mkdir(root .. "/repos/" .. name .. "/.git", "p")
     end
@@ -51,6 +55,7 @@ describe("workspace review", function()
   end)
 
   after_each(function()
+    vim.fn.stdpath = stdpath
     git.run = original
     vim.fn.delete(root, "rf")
   end)
@@ -85,10 +90,6 @@ describe("workspace review", function()
   it("keeps the workspace as the agent target when exporting outside Git", function()
     local folder = root .. "/workspace"
     vim.fn.mkdir(folder .. "/web/.git", "p")
-    local original_stdpath = vim.fn.stdpath
-    vim.fn.stdpath = function(key)
-      return key == "cache" and root or original_stdpath(key)
-    end
     local sent, target, ok
     local success, err = pcall(require("agentreview.send").send, {
       repo_root = folder,
@@ -111,11 +112,11 @@ describe("workspace review", function()
     }, function(result)
       ok = result
     end)
-    vim.fn.stdpath = original_stdpath
     assert.is_true(success, tostring(err))
     assert.is_true(ok)
     assert.equals(folder, target)
-    assert.equals(root .. "/agentreview/" .. vim.fn.sha256(folder) .. ".md", sent)
+    assert.equals(root .. "/agentreview/exports", vim.fs.dirname(sent))
+    assert.matches("^review%-%d+%-%x+%.md$", vim.fs.basename(sent))
     assert.equals(1, vim.fn.filereadable(sent))
   end)
 

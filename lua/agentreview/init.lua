@@ -2,6 +2,7 @@ local comments = require("agentreview.comments")
 local diff = require("agentreview.diff")
 local git = require("agentreview.git")
 local highlight = require("agentreview.highlight")
+local storage = require("agentreview.storage")
 local send = require("agentreview.send")
 local target = require("agentreview.target")
 local transports = require("agentreview.transport")
@@ -13,6 +14,8 @@ local defaults = {
   send_mode = "submit",
   prompt_template = "Review comments are in {path}",
   clear_on_send = true,
+  export_retention_days = 7,
+  export_max_files = 100,
 }
 
 M.config = vim.deepcopy(defaults)
@@ -38,7 +41,12 @@ local function get_transport()
 end
 
 function M.setup(opts)
-  M.config = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
+  local config = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
+  for _, key in ipairs({ "export_retention_days", "export_max_files" }) do
+    local n = config[key]
+    assert(type(n) == "number" and n >= 1 and n % 1 == 0, key .. " must be a positive integer")
+  end
+  M.config = config
 end
 
 local function visual_selection()
@@ -92,7 +100,12 @@ local function show_help()
     { "c", "comment (visual) / edit comment" },
     { "dc", "delete comment" },
     { "]r [r", "next / previous comment" },
-    { "gl", "list comments" },
+    { "gl", "list comments including outdated drafts" },
+    { "gc", "reattach an outdated comment (visual)" },
+    { "R", "refresh and keep drafts" },
+    { "U", "toggle untracked files" },
+    { "B", "toggle feature comparison" },
+    { "gB", "choose checkout base" },
     { "g?", "this help" },
   }
   for _, g in ipairs({
@@ -124,10 +137,10 @@ local function show_help()
   vim.bo[buf].bufhidden = "wipe"
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
-    row = math.floor((vim.o.lines - #lines) / 2) - 1,
+    row = math.max(0, math.floor((vim.o.lines - #lines) / 2) - 1),
     col = math.floor((vim.o.columns - width) / 2),
     width = width,
-    height = #lines,
+    height = math.min(#lines, vim.o.lines - 4),
     style = "minimal",
     border = "rounded",
     title = " Agent review ",
@@ -155,6 +168,7 @@ local function set_keymaps(buf)
     diff.next_hunk(comments.parsed, false)
   end)
   local function step(delta)
+    if not comments.index then return end
     local index = comments.index + delta
     while comments.review.files[index] do
       if comments.review:included(index) then
@@ -168,6 +182,9 @@ local function set_keymaps(buf)
   end)
   map("n", "[f", function()
     step(-1)
+  end)
+  map("x", "gc", function()
+    comments.reattach(visual_selection())
   end)
   map("x", "c", function()
     comments.add(visual_selection())
@@ -215,16 +232,62 @@ local function refresh_winbar()
   else
     text = "→ agent lookup failed"
   end
-  vim.wo[win].winbar = " %{b:agentreview_file} %= " .. text:gsub("%%", "%%%%")
+  vim.wo[win].winbar = " %{b:agentreview_file} · %{b:agentreview_mode} %= " .. text:gsub("%%", "%%%%")
 end
 
-local function show(root, lines, parsed, scope, workspace)
-  if #parsed.files == 0 then
-    notify("could not identify files in the diff", vim.log.levels.ERROR)
+local function discard()
+  if #comments.items == 0 then
+    return true
+  end
+  local prompt = ("Discard %d unsent review comment(s)?"):format(#comments.items)
+  return vim.fn.confirm(prompt, "&Cancel\n&Discard", 1) == 2
+end
+
+local function snapshot(root, opts)
+  local lines, parsed, workspace = diff.build(opts.base, root, opts.commit, M.config.untracked_excludes, opts)
+  if not lines then
+    return nil, parsed
+  end
+  local scope
+  if opts.commit then
+    local out, err = git.run({ "show", "-s", "--format=%H %s", opts.commit }, root)
+    if not out then
+      return nil, err
+    end
+    scope = "commit " .. vim.trim(out)
+  elseif opts.base then
+    scope = "all changes since " .. opts.base .. " (tracked files only)"
+  else
+    scope = opts.feature and "feature changes since each merge base" or "changes not committed yet"
+    scope = scope .. (opts.untracked and " (including eligible untracked files)" or " (tracked files only)")
+  end
+  return { lines = lines, parsed = parsed, workspace = workspace, scope = scope }
+end
+
+local function choose_base(co, apply)
+  local refs, err = git.branches(co.path)
+  if not refs then
+    return notify(err, vim.log.levels.ERROR)
+  end
+  table.insert(refs, 1, "Automatic (origin/HEAD)")
+  vim.ui.select(refs, { prompt = "Base for " .. co.repo .. " · " .. co.branch }, function(ref, index)
+    if ref then
+      apply(co.id, index ~= 1 and ref or nil)
+    end
+  end)
+end
+
+local function show(root, opts)
+  if not discard() then
     return
   end
-  if #comments.items > 0 then
-    notify(("discarding %d comment(s) from the previous review"):format(#comments.items), vim.log.levels.WARN)
+  local _, cleanup_err = storage.cleanup(M.config)
+  if cleanup_err then
+    notify(cleanup_err, vim.log.levels.WARN)
+  end
+  local initial, err = snapshot(root, opts)
+  if not initial then
+    return notify(err, vim.log.levels.ERROR)
   end
   if comments.buf and vim.api.nvim_buf_is_valid(comments.buf) then
     vim.api.nvim_buf_delete(comments.buf, { force = true })
@@ -244,9 +307,11 @@ local function show(root, lines, parsed, scope, workspace)
     vim.cmd("tabnew")
     buf = vim.api.nvim_get_current_buf()
   end
-  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].buftype = "acwrite"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].undolevels = -1
   vim.bo[buf].filetype = "diff"
   vim.api.nvim_buf_set_name(buf, "agentreview://diff")
   vim.wo.number = true
@@ -255,83 +320,193 @@ local function show(root, lines, parsed, scope, workspace)
   vim.wo.conceallevel = 2
   vim.wo.concealcursor = "nvic"
 
-  M.root = root
-  M.scope = scope
-  local sync
-  local function select_file(index, row)
-    local file = parsed.files[index]
-    if not parsed:included(index) then
+  M.root, M.scope = root, initial.scope
+  local parsed, lines = initial.parsed, initial.lines
+  local multi = not opts.base and not opts.commit
+  local sync, update_tree, refreshing
+  local function changed()
+    if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
-    if comments.index ~= index then
-      local next_file = parsed.files[index + 1]
-      local slice = vim.list_slice(lines, file.line, next_file and next_file.line - 1 or #lines)
+    for _, file in ipairs(parsed.files) do
+      file.comments = nil
+    end
+    for _, c in ipairs(comments.items) do
+      local file = parsed.files[c.index]
+      if file then
+        file.comments = (file.comments or 0) + 1
+      end
+    end
+    local title = opts.commit and "Commit" or opts.base or (opts.feature and "Feature" or "Pending")
+    if multi then
+      title = title .. (opts.untracked and " · U on" or (" · %d new hidden"):format(parsed.count))
+    end
+    parsed.title = ("%s · %d files"):format(title, #parsed.files)
+    vim.b[buf].agentreview_mode = ("%s · %d comments"):format(title, #comments.items)
+    vim.bo[buf].modified = #comments.items > 0
+    if update_tree then
+      update_tree(parsed, comments.index)
+    end
+  end
+
+  local function select_file(index, row, restoring)
+    local file = parsed.files[index]
+    if index and not parsed:included(index) then
+      return
+    end
+    if not index or comments.index ~= index then
+      local slice
+      if file then
+        local following = parsed.files[index + 1]
+        slice = vim.list_slice(lines, file.line, following and following.line - 1 or #lines)
+      else
+        slice = { "No visible changes", "", multi and "U  New files    B  Feature changes    gB  Base    R  Refresh" or "R  Refresh" }
+      end
       local current = diff.parse(slice)
       vim.bo[buf].modifiable = true
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, slice)
       vim.bo[buf].modifiable = false
+      vim.bo[buf].modified = #comments.items > 0
       highlight.apply(buf, slice, current)
       comments.display(index, current)
-      local label = file.path
-      if file.checkout then
-        label = file.checkout.branch .. "  " .. label
-        if file.checkout.linked then
-          label = label .. "  ·  " .. file.checkout.path
+      local label = file and file.path or "No visible changes"
+      local co = file and file.checkout
+      if co then
+        label = co.branch .. "  " .. label
+        if co.linked then
+          label = label .. "  ·  " .. co.path
+        end
+        if co.base or co.warning then
+          label = label .. "  ← " .. (co.base or co.warning)
         end
       end
-      vim.b[buf].agentreview_file = ("%d/%d  %s"):format(index, #parsed.files, label)
+      vim.b[buf].agentreview_file = ("%d/%d  %s"):format(index or 0, #parsed.files, label)
     end
     vim.api.nvim_win_set_cursor(0, { row or 1, 0 })
     vim.cmd("normal! zt")
-    sync(index)
+    if not restoring and sync then
+      sync(index)
+    end
   end
 
-  comments.attach(buf, select_file, parsed)
+  local function refresh(key, id, ref)
+    local win = vim.fn.bufwinid(buf)
+    if refreshing or win == -1 or comments.buf ~= buf then
+      return
+    end
+    refreshing = true
+    local next_opts = vim.deepcopy(opts)
+    if key == "U" then
+      next_opts.untracked = not opts.untracked
+    elseif key == "B" then
+      next_opts.feature = not opts.feature
+    elseif id then
+      next_opts.overrides[id] = ref
+      next_opts.feature = true
+    end
+    local ok, next_view, failure = pcall(snapshot, root, next_opts)
+    refreshing = false
+    if not ok or not next_view then
+      return notify(failure or next_view, vim.log.levels.ERROR)
+    end
+    if comments.buf ~= buf or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local old = parsed.files[comments.index]
+    local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+    local fresh = next_view.parsed
+    local index = old and (fresh.by_key[old.key] or fresh.renamed[old.key])
+    local restore = index and fresh:included(index)
+    if not restore then
+      index = nil
+      for i in ipairs(fresh.files) do
+        if fresh:included(i) then
+          index = i
+          break
+        end
+      end
+    end
+    comments.reconcile(fresh, next_view.lines)
+    parsed, lines, opts, M.scope = fresh, next_view.lines, next_opts, next_view.scope
+    vim.api.nvim_win_call(win, function()
+      select_file(index, 1, true)
+      if restore then
+        vim.fn.winrestview(view)
+      end
+    end)
+    changed()
+  end
+
+  local actions = { R = function() refresh("R") end }
+  if multi then
+    actions.U = function() refresh("U") end
+    actions.B = function() refresh("B") end
+    actions.gB = function(co)
+      local file = parsed.files[comments.index]
+      co = co or (file and file.checkout)
+      local function pick(choice)
+        if choice then
+          choose_base(choice, function(id, ref) refresh("gB", id, ref) end)
+        end
+      end
+      if co then
+        pick(co)
+      else
+        vim.ui.select(parsed.checkouts, {
+          prompt = "Choose checkout",
+          format_item = function(c) return c.repo .. " · " .. c.branch end,
+        }, pick)
+      end
+    end
+  end
+  comments.attach(buf, select_file, parsed, changed)
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buf,
+    callback = function()
+      if comments.buf == buf then
+        comments.attach(nil, nil, nil)
+        comments.parsed = nil
+      end
+    end,
+  })
   set_keymaps(buf)
-  sync = require("agentreview.tree").attach(buf, parsed, workspace or #parsed.files > 1, select_file, root)
-  select_file(1)
+  for key, action in pairs(actions) do
+    vim.keymap.set("n", key, action, { buffer = buf, silent = true })
+  end
+  vim.api.nvim_create_autocmd("QuitPre", {
+    buffer = buf,
+    callback = function()
+      if discard() then
+        vim.bo[buf].modified = false
+      end
+    end,
+  })
+  changed()
+  sync, update_tree = require("agentreview.tree").attach(buf, parsed, initial.workspace or #parsed.files > 1, select_file, root, actions)
+  select_file(parsed.files[1] and 1 or nil)
   refresh_winbar()
 end
 
 function M.open(base)
-  base = base or ""
+  base = base ~= "" and base or nil
+  local cwd = vim.fn.getcwd()
   local root
-  if base == "" then
-    local cwd = vim.fn.getcwd()
-    root = git.root(cwd) or cwd
-  else
+  if base then
     root = repo_root()
+  else
+    root = git.root(cwd) or cwd
   end
-  if not root then
-    return
+  if root then
+    local visible = M.config.show_untracked
+    if visible == nil then
+      visible = not vim.tbl_contains(M.config.untracked_excludes or {}, "*")
+    end
+    show(root, { base = base, feature = false, untracked = visible, overrides = {}, selected = {} })
   end
-  local lines, parsed, workspace = diff.build(base ~= "" and base or nil, root, nil, M.config.untracked_excludes)
-  if not lines then
-    notify(parsed, vim.log.levels.ERROR)
-    return
-  end
-  local scope = "changes not committed yet (staged, unstaged and untracked files)"
-  if vim.tbl_contains(M.config.untracked_excludes or {}, "*") then
-    scope = "changes not committed yet (staged and unstaged, tracked files only)"
-  end
-  if base ~= "" then
-    scope = ("all changes since %s, committed and not (tracked files only)"):format(base)
-  end
-  show(root, lines, parsed, scope, workspace)
 end
 
 local function open_rev(root, rev)
-  local lines, parsed = diff.build(nil, root, rev)
-  if not lines then
-    notify(parsed, vim.log.levels.ERROR)
-    return
-  end
-  local out, err = git.run({ "show", "-s", "--format=%H %s", rev }, root)
-  if not out then
-    notify(err, vim.log.levels.ERROR)
-    return
-  end
-  show(root, lines, parsed, "commit " .. vim.trim(out))
+  show(root, { commit = rev, selected = {} })
 end
 
 function M.open_commit(rev)
@@ -376,6 +551,10 @@ end
 
 function M.send()
   local pending = comments.sorted()
+  local retained = #comments.items - #pending
+  if retained > 0 then
+    notify(("%d hidden or outdated comments excluded"):format(retained), vim.log.levels.WARN)
+  end
   if #pending == 0 then
     notify("no comments to send", vim.log.levels.ERROR)
     return
@@ -387,6 +566,7 @@ function M.send()
   end
   send.send({
     comments = pending,
+    config = M.config,
     scope = M.scope,
     transport = transport,
     repo_root = root,

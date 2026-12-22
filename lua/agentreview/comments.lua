@@ -68,7 +68,8 @@ local function input(initial, cb)
   vim.cmd.startinsert({ bang = true })
 end
 
-function M.attach(buf, select_file, review)
+function M.attach(buf, select_file, review, changed)
+  M.changed = changed or function() end
   M.review = review
   M.buf, M.select_file, M.items = buf, select_file, {}
   M.index = nil
@@ -78,7 +79,7 @@ function M.display(index, parsed)
   M.index, M.parsed = index, parsed
   vim.api.nvim_buf_clear_namespace(M.buf, ns, 0, -1)
   for _, c in ipairs(M.items) do
-    if c.index == index then
+    if index and c.index == index then
       render(c)
     end
   end
@@ -91,6 +92,7 @@ function M.clear(sent)
   M.items = sent and vim.tbl_filter(function(c)
     return not vim.tbl_contains(sent, c)
   end, M.items) or {}
+  M.changed()
 end
 
 function M.sorted()
@@ -114,35 +116,137 @@ function M.at(lnum)
   end
 end
 
-function M.add(sel)
+local function anchor(sel)
   local range, err = diff.range(M.parsed, sel.first, sel.last)
   if not range then
     vim.notify("agentreview: " .. err, vim.log.levels.ERROR)
     return
   end
-  local snippet = vim.api.nvim_buf_get_lines(M.buf, sel.first - 1, sel.last, false)
-  local index = M.index
+  local file = M.review.files[M.index]
+  local lines = vim.api.nvim_buf_get_lines(M.buf, 0, -1, false)
+  return {
+    index = M.index,
+    key = file.key,
+    checkout = file.checkout,
+    feature = M.review.options.feature,
+    path = range.path,
+    start = range.start,
+    ["end"] = range["end"],
+    snippet = vim.list_slice(lines, sel.first, sel.last),
+    fingerprint = vim.fn.sha256(table.concat(lines, "\n")),
+    first = sel.first,
+    last = sel.last,
+    selected = sel.selected,
+    charwise = sel.charwise,
+    sc = sel.sc,
+    ec = sel.ec,
+  }
+end
+
+local function locate(c, lines, file, stop)
+  if not file.fingerprint then
+    file.fingerprint = vim.fn.sha256(table.concat(lines, "\n", file.line, stop))
+  end
+  if file.fingerprint == c.fingerprint then
+    return file.line + c.first - 1
+  end
+  local match
+  for i = file.line, stop - #c.snippet + 1 do
+    if lines[i] == c.snippet[1] and vim.deep_equal(c.snippet, vim.list_slice(lines, i, i + #c.snippet - 1)) then
+      if match then
+        return nil
+      end
+      match = i
+    end
+  end
+  return match
+end
+
+function M.reconcile(review, lines)
+  for _, c in ipairs(M.items) do
+    local i = review.by_key[c.key] or review.renamed[c.key]
+    local file = review.files[i]
+    local co = c.checkout and review.by_id[c.checkout.id]
+    local relative = co and c.path:sub(#c.checkout.prefix + 1)
+    local hidden = co and ((not review.options.untracked and co.untracked[co.prefix .. relative])
+      or c.feature ~= review.options.feature)
+    c.index, c.mark, c.vmark = nil, nil, nil
+    if file and (not co or co.branch == c.checkout.branch) then
+      local stop = review.files[i + 1] and review.files[i + 1].line - 1 or #lines
+      local found = locate(c, lines, file, stop)
+      if found then
+        local last = found + #c.snippet - 1
+        local range = diff.range(review, found, last)
+        if range then
+          c.first, c.last = found - file.line + 1, last - file.line + 1
+          c.start, c["end"] = range.start, range["end"]
+          c.path, c.key, c.index, c.checkout = file.path, file.key, i, file.checkout
+          c.fingerprint = file.fingerprint
+          c.feature = review.options.feature
+        end
+      end
+    end
+    c.outdated = not c.index and (c.outdated or not hidden)
+  end
+  M.review, M.index = review, nil
+end
+
+function M.add(sel)
+  local c = anchor(sel)
+  if not c then
+    return
+  end
   input("", function(text)
-    local c = {
-      index = index,
-      checkout = M.review.files[index].checkout,
-      path = range.path,
-      start = range.start,
-      ["end"] = range["end"],
-      snippet = snippet,
-      selected = sel.charwise and sel.selected or nil,
-      text = text,
-      first = sel.first,
-      last = sel.last,
-      charwise = sel.charwise,
-      sc = sel.sc,
-      ec = sel.ec,
-    }
+    c.text = text
     M.items[#M.items + 1] = c
     if c.index == M.index then
       render(c)
     end
+    M.changed()
   end)
+end
+
+function M.outdated()
+  return vim.tbl_filter(function(c)
+    return c.outdated
+  end, M.items)
+end
+
+local function describe(c)
+  return ("%s:%d-%d %s"):format(c.checkout and (c.checkout.branch .. " " .. c.path) or c.path,
+    c.start, c["end"], c.text:gsub("\n", " "))
+end
+
+function M.reattach(sel)
+  local stale = M.outdated()
+  if #stale == 0 then
+    return vim.notify("agentreview: no outdated comments")
+  end
+  local replacement = anchor(sel)
+  if not replacement then
+    return
+  end
+  vim.ui.select(stale, { prompt = "Reattach comment", format_item = describe }, function(choice)
+    if choice then
+      for i, c in ipairs(M.items) do
+        if c == choice then
+          replacement.text = c.text
+          M.items[i] = replacement
+          render(replacement)
+          M.changed()
+          break
+        end
+      end
+    end
+  end)
+end
+
+function M.inspect(c)
+  local message = table.concat({ describe(c), c.checkout and c.checkout.path or "", table.concat(c.snippet, "\n"),
+    "", "Select lines in the diff and press gc to reattach." }, "\n")
+  if vim.fn.confirm(message, "&Keep\n&Delete", 1) == 2 then
+    M.delete(c)
+  end
 end
 
 function M.edit(c)
@@ -155,17 +259,23 @@ function M.edit(c)
 end
 
 function M.delete(c)
-  vim.api.nvim_buf_del_extmark(M.buf, ns, c.mark)
-  vim.api.nvim_buf_del_extmark(M.buf, ns, c.vmark)
+  if c.index and c.index == M.index then
+    vim.api.nvim_buf_del_extmark(M.buf, ns, c.mark)
+    vim.api.nvim_buf_del_extmark(M.buf, ns, c.vmark)
+  end
   for i, item in ipairs(M.items) do
     if item == c then
       table.remove(M.items, i)
+      M.changed()
       break
     end
   end
 end
 
 function M.jump(forward)
+  if not M.index then
+    return
+  end
   local cur = vim.api.nvim_win_get_cursor(0)[1]
   local list = M.sorted()
   for i = 1, #list do
@@ -180,12 +290,12 @@ end
 
 function M.list()
   local items = {}
-  local sorted = M.sorted()
+  local sorted = vim.list_extend(M.sorted(), M.outdated())
   for _, c in ipairs(sorted) do
     items[#items + 1] = {
       bufnr = M.buf,
       lnum = c.first,
-      text = ("%s:%d-%d %s"):format(c.checkout and (c.checkout.branch .. " " .. c.path) or c.path, c.start, c["end"], c.text:gsub("\n", " ")),
+      text = (c.outdated and "[outdated] " or "") .. describe(c),
     }
   end
   vim.fn.setqflist({}, " ", { title = "Agent review comments", items = items })
@@ -193,7 +303,10 @@ function M.list()
   vim.keymap.set("n", "<CR>", function()
     local c = sorted[vim.fn.line(".")]
     local win = vim.fn.bufwinid(M.buf)
-    if c and win ~= -1 then
+    if c and c.outdated then
+      return M.inspect(c)
+    end
+    if c and win ~= -1 and c.index then
       vim.api.nvim_set_current_win(win)
       M.select_file(c.index, c.first)
     end

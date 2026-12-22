@@ -34,7 +34,13 @@ function M.render(comments, scope)
     end
     out[#out + 1] = ("## %s:%d-%d"):format(path, c.start, c["end"])
     if c.checkout then
-      out[#out + 1] = "Branch " .. inline(c.checkout.branch)
+      local co = c.checkout
+      out[#out + 1] = "Branch " .. inline(co.branch)
+      if co.base then
+        out[#out + 1] = "Base " .. inline(co.base) .. " at " .. inline(co.merge_base)
+      elseif co.warning then
+        out[#out + 1] = "Pending changes only (base unavailable)"
+      end
     end
     out[#out + 1] = f .. "diff"
     out[#out + 1] = snippet
